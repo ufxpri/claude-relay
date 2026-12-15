@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import os
 import re
 import secrets
@@ -67,6 +68,14 @@ CREATE TABLE IF NOT EXISTS messages (
   to_session TEXT, to_member TEXT,            -- 둘 다 NULL이면 프로젝트 전체
   kind TEXT NOT NULL,                          -- message | question | answer
   body TEXT NOT NULL, reply_to INTEGER, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cards (            -- 세션 소개 카드: 누구에게 물을지 고르는 데 쓴다
+  session_id TEXT PRIMARY KEY, member TEXT NOT NULL, project TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '', summary_at TEXT,
+  recent_files TEXT NOT NULL DEFAULT '[]',     -- 이 세션에서 읽고 고친 파일(경로만)
+  tree TEXT NOT NULL DEFAULT '{}',             -- 작업 공간 구조 요약
+  docs TEXT NOT NULL DEFAULT '[]',             -- 공유에 동의한 계획 문서 [{path, text, truncated, redacted}]
+  updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS event_acks (      -- 메시지함에서 처리한 요청 소식(멤버별)
   member TEXT NOT NULL, event_id INTEGER NOT NULL, PRIMARY KEY (member, event_id)
@@ -403,10 +412,151 @@ def ep_session_heartbeat(c, me, req, body):
         args.append(body["branch"])
     c.execute(f"UPDATE sessions SET {', '.join(sets)} WHERE id=?", (*args, s["id"]))
     s = session_row(c, s["id"])
+    if isinstance(body.get("recent_files"), list):
+        upsert_card(c, s, recent_files=json.dumps([str(x)[:300] for x in body["recent_files"][:30]], ensure_ascii=False))
     fetch = body.get("fetch", True)
     return {"session": session_view(s),
             "messages": pending_messages(c, s, mark=True) if fetch else [],
             "task_events": task_events_for(c, me, s["project"], mark=True) if fetch else []}
+
+
+# ------------------------------------------------------------------ cards
+
+CARD_MAX = 256 * 1024
+CARD_KEEP = timedelta(days=7)  # 닫힌 세션의 카드는 7일 동안 "마지막 모습"으로 남긴다
+
+
+def upsert_card(c, s: sqlite3.Row, **fields) -> None:
+    ts = now()
+    c.execute("INSERT OR IGNORE INTO cards(session_id, member, project, updated_at) VALUES (?,?,?,?)",
+              (s["id"], s["member"], s["project"], ts))
+    sets, args = ["updated_at=?", "project=?"], [ts, s["project"]]
+    for k, v in fields.items():
+        sets.append(f"{k}=?")
+        args.append(v)
+    c.execute(f"UPDATE cards SET {', '.join(sets)} WHERE session_id=?", (*args, s["id"]))
+
+
+def ep_session_card(c, me, req, body):
+    """PUT: 내 세션 카드 갱신(summary, recent_files, tree, docs 중 보낸 것만)."""
+    s = own_session(c, me, req.path_params["sid"])
+    fields = {}
+    if "summary" in body:
+        fields["summary"] = str(body["summary"])[:1500]
+        fields["summary_at"] = now()
+    for k, default in (("recent_files", []), ("tree", {}), ("docs", [])):
+        if k in body:
+            v = json.dumps(body[k] if body[k] is not None else default, ensure_ascii=False)
+            if len(v) > CARD_MAX:
+                raise ApiError(f"{k}가 너무 큽니다({len(v)} > {CARD_MAX}).", 413)
+            fields[k] = v
+    upsert_card(c, s, **fields)
+    return {"ok": True}
+
+
+def card_view(c, row: sqlite3.Row, full: bool) -> dict:
+    s = c.execute("SELECT * FROM sessions WHERE id=?", (row["session_id"],)).fetchone()
+    docs = json.loads(row["docs"])
+    out = {
+        "session": session_view(s) if s else {"id": row["session_id"], "short": row["session_id"][:8],
+                                              "member": row["member"], "presence": "ended", "open": False},
+        "summary": row["summary"], "summary_at": row["summary_at"],
+        "recent_files": json.loads(row["recent_files"]), "tree": json.loads(row["tree"]),
+        "docs": docs if full else [{k: d.get(k) for k in ("path", "truncated", "redacted")} for d in docs],
+        "updated_at": row["updated_at"],
+    }
+    return out
+
+
+def project_cards(c, project: str) -> list[sqlite3.Row]:
+    """열린 세션 카드 + 7일 안에 닫힌 세션 카드(같은 사람·같은 폴더의 더 새 카드가 있으면 뺀다)."""
+    cutoff = (now_dt() - CARD_KEEP).isoformat(timespec="seconds")
+    rows = c.execute(
+        "SELECT k.*, s.cwd AS cwd, s.ended_at AS ended_at FROM cards k LEFT JOIN sessions s ON s.id=k.session_id"
+        " WHERE k.project=? AND k.updated_at > ? ORDER BY k.updated_at DESC", (project, cutoff)).fetchall()
+    seen, out = set(), []
+    for r in rows:
+        key = (r["member"], r["cwd"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
+
+def ep_project_cards(c, me, req, body):
+    project_row(c, req.path_params["name"])
+    return [card_view(c, r, full=False) for r in project_cards(c, req.path_params["name"])]
+
+
+def ep_card(c, me, req, body):
+    row = c.execute("SELECT * FROM cards WHERE session_id LIKE ?", (req.path_params["sid"] + "%",)).fetchall()
+    if len(row) != 1:
+        raise ApiError("카드를 찾지 못했습니다(세션 id 앞부분이 맞는지 확인).", 404)
+    return card_view(c, row[0], full=True)
+
+
+def _snippet(text: str, tok: str, width: int = 120) -> str:
+    low = text.lower()
+    i = low.find(tok)
+    line_start = text.rfind("\n", 0, i) + 1
+    line_end = text.find("\n", i)
+    line = text[line_start: line_end if line_end != -1 else len(text)].strip()
+    return line if len(line) <= width else line[:width - 1] + "…"
+
+
+def ep_who(c, me, req, body):
+    """q에 맞는 세션을 카드(요약·상태·계획 문서·최근 파일·폴더 구조)에서 찾아 점수순으로."""
+    project = req.path_params["name"]
+    project_row(c, project)
+    q = (req.query_params.get("q") or "").strip().lower()
+    toks = [t for t in re.findall(r"[0-9a-z가-힣_./-]+", q) if len(t) >= 2]
+    if not toks:
+        raise ApiError("q에 찾을 낱말을 적어 주세요.")
+    results = []
+    for r in project_cards(c, project):
+        v = card_view(c, r, full=True)
+        status = v["session"].get("status_text") or ""
+        files = list(dict.fromkeys(list(v["recent_files"]) + list((v["tree"] or {}).get("recent", []))))
+        dirs = [d.get("path", "") for d in (v["tree"] or {}).get("dirs", [])]
+        score, why = 0.0, []
+        for t in toks:
+            hit = False
+            for label, text, w in (("요약", v["summary"], 4), ("상태", status, 4)):
+                if t in text.lower():
+                    score += w
+                    why.append(f"{label}: {_snippet(text, t)}")
+                    hit = True
+            for d in v["docs"]:
+                n = d.get("text", "").lower().count(t)
+                if n:
+                    score += min(n, 5) * 1.5
+                    why.append(f"{d['path']}: {_snippet(d['text'], t)}")
+                    hit = True
+            fh = [f for f in files if t in f.lower()]
+            if fh:
+                score += min(len(fh), 5) * 2
+                why.append("파일: " + ", ".join(fh[:5]))
+                hit = True
+            dh = [d for d in dirs if t in d.lower()]
+            if dh:
+                score += len(dh)
+                why.append("폴더: " + ", ".join(dh[:5]))
+                hit = True
+            if hit:
+                score += 1  # 낱말 하나라도 맞으면 가산
+        if score > 0:
+            if v["session"].get("open"):
+                score *= 1.2
+            seen_why, uniq = set(), []
+            for w_ in why:
+                if w_ not in seen_why:
+                    seen_why.add(w_)
+                    uniq.append(w_)
+            results.append({"score": round(score, 1), "session": v["session"], "summary": v["summary"],
+                            "why": uniq[:6]})
+    results.sort(key=lambda x: -x["score"])
+    return results[:5]
 
 
 def ep_session_end(c, me, req, body):
@@ -772,6 +922,10 @@ routes = [
     Route("/api/sessions/{sid}/messages", endpoint(ep_session_messages)),
     Route("/api/sessions/{sid}/poll", endpoint(ep_session_poll), methods=["POST"]),
     Route("/api/sessions/{sid}/ack", endpoint(ep_session_ack), methods=["POST"]),
+    Route("/api/sessions/{sid}/card", endpoint(ep_session_card), methods=["PUT"]),
+    Route("/api/cards/{sid}", endpoint(ep_card)),
+    Route("/api/projects/{name}/cards", endpoint(ep_project_cards)),
+    Route("/api/projects/{name}/who", endpoint(ep_who)),
     Route("/api/files", endpoint(ep_file_request), methods=["POST"]),
     Route("/api/files/{rid:int}", endpoint(ep_file_request_get)),
     Route("/api/files/{rid:int}/fulfill", endpoint(ep_file_fulfill), methods=["POST"]),

@@ -15,8 +15,12 @@
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import json
 import os
+import re
+import time
 import socket
 import subprocess
 import urllib.error
@@ -87,9 +91,148 @@ def resolve_project(cfg: dict, cwd: str) -> dict | None:
 
 def bind_dir(cfg: dict, path: str, project: str, share_files: bool = True) -> str:
     root = os.path.realpath(os.path.expanduser(path))
-    cfg.setdefault("projects", {})[root] = {"project": project, "share_files": share_files}
+    old = cfg.setdefault("projects", {}).get(root)
+    entry = {"project": project, "share_files": share_files}
+    if isinstance(old, dict) and "share_docs" in old and old.get("project") == project:
+        entry["share_docs"] = old["share_docs"]  # 같은 프로젝트로 다시 연결하면 문서 공유 동의는 그대로
+    cfg["projects"][root] = entry
     save_config(cfg)
     return root
+
+
+def set_share_docs(cfg: dict, root: str, value: bool) -> None:
+    v = cfg.get("projects", {}).get(root)
+    if v is None:
+        raise RelayError(f"{root}는 연결된 폴더가 아닙니다.")
+    entry = mapping_entry(v)
+    entry["share_docs"] = bool(value)
+    cfg["projects"][root] = {k: entry[k] for k in ("project", "share_files", "share_docs")}
+    save_config(cfg)
+
+
+# ------------------------------------------------------------------ 공유 규칙 · 세션 카드 재료
+
+DENY_PATTERNS = [
+    ".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa*", "id_ed25519*", "*.keystore", "*.jks",
+    "credentials*", "*secret*", "*.sqlite", "*.db", ".netrc", ".npmrc", ".pypirc",
+]
+DENY_DIRS = {".git", ".ssh", ".aws", ".gnupg", ".relay", "node_modules", ".venv", "__pycache__"}
+SKIP_DIRS = DENY_DIRS | {"dist", "build", ".next", "target", ".idea", ".vscode", "venv", ".cache", ".claude"}
+
+
+def is_denied(rel: str) -> bool:
+    parts = [p for p in rel.replace("\\", "/").split("/") if p not in ("", ".")]
+    if any(p in DENY_DIRS for p in parts[:-1]) or (parts and parts[-1] in DENY_DIRS):
+        return True
+    name = parts[-1] if parts else ""
+    return any(fnmatch.fnmatch(name.lower(), pat) for pat in DENY_PATTERNS)
+
+
+# 계획 문서로 보는 파일(이름, 소문자 비교). docs/plans/specs 폴더 안이면 이름에 plan·spec 등이 들어간 .md도.
+DOC_NAMES = ["claude.md", "agents.md", "plan*.md", "todo*.md", "roadmap*.md", "spec*.md", "기획*.md", "계획*.md"]
+DOC_DIRS = {"docs", "doc", "plans", "plan", "specs", "spec", "design"}
+DOC_HINTS = ("plan", "spec", "design", "roadmap", "기획", "계획", "설계")
+DOC_MAX = 20 * 1024
+DOCS_MAX = 8
+
+_SECRET_LINE = [
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"\b(rly_|sk-|sk_live_|ghp_|gho_|ghs_|github_pat_|xox[abpr]-|AKIA|AIza)[A-Za-z0-9_\-]{8,}"),
+    re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret)\b\s*[:=]\s*\S+"),
+    re.compile(r"(비밀번호|패스워드|토큰|시크릿)\s*[:=]\s*\S+"),
+    re.compile(r"\b\d{1,3}(\.\d{1,3}){3}\b"),                       # IP 주소
+    re.compile(r"://[^/\s:@]+:[^/\s@]+@"),                              # 주소 안의 아이디:비밀번호
+    re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),       # 이메일
+    re.compile(r"\b[A-Za-z0-9+/_\-]{40,}={0,2}(?![A-Za-z0-9])"),        # 길게 이어진 키처럼 보이는 문자열
+]
+
+
+def redact(text: str) -> tuple[str, int]:
+    """비밀값·내부 주소처럼 보이는 줄을 가린다. (가린 글, 가린 줄 수)"""
+    out, n, in_key = [], 0, False
+    for line in text.splitlines():
+        if "PRIVATE KEY-----" in line:
+            in_key = "BEGIN" in line
+            out.append("[가림: 비밀키]")
+            n += 1
+            continue
+        if in_key:
+            continue
+        if any(p.search(line) for p in _SECRET_LINE):
+            out.append("[가림: 비밀값이나 내부 주소로 보이는 줄]")
+            n += 1
+        else:
+            out.append(line)
+    return "\n".join(out), n
+
+
+def _walk(root: str, max_depth: int, limit: int = 5000):
+    """(상대 경로, mtime) — 막힌 폴더·파일과 빌드 폴더는 건너뛴다."""
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_dir = os.path.relpath(dirpath, root)
+        depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")) if depth < max_depth else []
+        for f in filenames:
+            rel = f if rel_dir == "." else os.path.join(rel_dir, f)
+            if is_denied(rel) or f.startswith("."):
+                continue
+            try:
+                yield rel, os.path.getmtime(os.path.join(dirpath, f))
+            except OSError:
+                continue
+            count += 1
+            if count >= limit:
+                return
+
+
+def is_doc(rel: str) -> bool:
+    parts = rel.lower().split(os.sep)
+    name = parts[-1]
+    if not name.endswith(".md"):
+        return False
+    if any(fnmatch.fnmatch(name, pat) for pat in DOC_NAMES):
+        return True
+    return any(p in DOC_DIRS for p in parts[:-1]) and any(h in name for h in DOC_HINTS)
+
+
+def find_docs(root: str) -> list[str]:
+    """공유 후보 계획 문서(작업 공간 안, 깊이 3까지). CLAUDE.md가 먼저, 나머지는 최근 바뀐 순."""
+    found = [(rel, mt) for rel, mt in _walk(root, 3) if is_doc(rel)]
+    found.sort(key=lambda x: (os.path.basename(x[0]).lower() != "claude.md", -x[1]))
+    return [rel for rel, _ in found[:DOCS_MAX]]
+
+
+def read_doc(root: str, rel: str) -> dict:
+    with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
+        text = f.read(DOC_MAX * 4)
+    truncated = False
+    if len(text.encode("utf-8")) > DOC_MAX:
+        heads = [l for l in text.splitlines() if l.startswith("#")]
+        body = text.encode("utf-8")[: DOC_MAX // 2].decode("utf-8", "ignore")
+        text = "\n".join(["[목차]", *heads[:80], "", "[앞부분]", body])
+        truncated = True
+    text, n = redact(text)
+    return {"path": rel, "text": text, "truncated": truncated, "redacted": n}
+
+
+def build_tree(root: str) -> dict:
+    """작업 공간 구조 요약: 폴더별 파일 수(깊이 2), 전체 수, 최근 바뀐 파일 10개."""
+    files = list(_walk(root, 4))
+    dirs: dict[str, int] = {}
+    for rel, _ in files:
+        parts = rel.split(os.sep)
+        key = parts[0] if len(parts) == 1 else os.sep.join(parts[:2]) if len(parts) > 2 else parts[0]
+        if len(parts) > 1:
+            dirs[key] = dirs.get(key, 0) + 1
+    top = sorted(dirs.items(), key=lambda x: -x[1])[:40]
+    recent = [rel for rel, _ in sorted(files, key=lambda x: -x[1])[:10]]
+    return {"files": len(files), "dirs": [{"path": d, "files": n} for d, n in top], "recent": recent,
+            "branch": git_branch(root), "folder": os.path.basename(root)}
+
+
+def digest(obj) -> str:
+    return hashlib.sha1(json.dumps(obj, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 # ------------------------------------------------------------------ HTTP
