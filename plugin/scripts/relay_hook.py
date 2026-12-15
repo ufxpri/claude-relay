@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import time
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import relay_lib as R  # noqa: E402
@@ -19,6 +20,28 @@ POST_TOOL_INTERVAL = 15  # 초. 도구 호출마다 서버를 두드리지 않�
 CARD_NUDGE = 45 * 60      # 카드 요약이 이보다 오래되면 프롬프트 때 한 번 일러 준다
 RECENT_MAX = 30
 FILE_KEYS = ("file_path", "notebook_path", "path")
+EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+
+
+def start_turn(st: dict, inp: dict) -> None:
+    head = R.git_head(st["root"]) if st.get("root") else ""
+    st["turn"] = {"prompt": str(inp.get("prompt") or "")[:500], "at": time.time(), "edits": [], "head": head}
+
+
+def finish_turn(st: dict) -> None:
+    """한 번의 작업(프롬프트→멈춤)에서 파일을 고쳤거나 커밋했으면 작업 기록 초안을 내 PC에 남긴다."""
+    turn = st.pop("turn", None)
+    if not turn or not st.get("root"):
+        return
+    commits = R.git_commits_after(st["root"], turn.get("head", ""))
+    if not turn["edits"] and not commits:
+        return
+    drafts = R.load_drafts()
+    drafts.append({
+        "id": f"d{int(time.time() * 1000)}", "project": st["project"], "session_id": st["session_id"],
+        "at": datetime.now().astimezone().isoformat(timespec="seconds"), "prompt": turn["prompt"], "files": turn["edits"], "commits": commits,
+    })
+    R.save_drafts(drafts)
 
 
 def record_tool(st: dict, inp: dict) -> bool:
@@ -40,6 +63,9 @@ def record_tool(st: dict, inp: dict) -> bool:
         rel = os.path.relpath(p, root)
         if R.is_denied(rel):
             continue
+        turn = st.get("turn")
+        if name in EDIT_TOOLS and turn is not None and rel not in turn["edits"]:
+            turn["edits"].append(rel)
         recent = [r for r in st.get("recent_files", []) if r != rel]
         st["recent_files"] = [rel, *recent][:RECENT_MAX]
         st["recent_dirty"] = True
@@ -130,6 +156,10 @@ def main() -> None:
             pass
         R.clear_state()
         return
+    if event == "prompt":
+        start_turn(st, inp)
+    elif event == "stop":
+        finish_turn(st)
     if event == "post-tool":
         if record_tool(st, inp):
             R.write_state(st)

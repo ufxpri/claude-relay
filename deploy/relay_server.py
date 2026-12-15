@@ -77,6 +77,11 @@ CREATE TABLE IF NOT EXISTS cards (            -- 세션 소개 카드: 누구에
   docs TEXT NOT NULL DEFAULT '[]',             -- 공유에 동의한 계획 문서 [{path, text, truncated, redacted}]
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS worklog (          -- 사용자가 골라서 올린 작업 내역
+  id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, member TEXT NOT NULL, session_id TEXT,
+  text TEXT NOT NULL, files TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS worklog_pm ON worklog(project, member, id);
 CREATE TABLE IF NOT EXISTS event_acks (      -- 메시지함에서 처리한 요청 소식(멤버별)
   member TEXT NOT NULL, event_id INTEGER NOT NULL, PRIMARY KEY (member, event_id)
 );
@@ -454,6 +459,42 @@ def ep_session_card(c, me, req, body):
     return {"ok": True}
 
 
+def worklog_rows(c, project: str, member: str | None, limit: int) -> list[dict]:
+    q, args = "SELECT * FROM worklog WHERE project=?", [project]
+    if member:
+        q += " AND member=?"
+        args.append(member)
+    rows = c.execute(q + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
+    return [{**dict(r), "files": json.loads(r["files"])} for r in rows]
+
+
+def ep_session_worklog(c, me, req, body):
+    """POST: 고른 작업 내역 올리기. body: entries=[{text, files}], notify(기본 true: 프로젝트 메시지함에 소식)"""
+    s = own_session(c, me, req.path_params["sid"])
+    entries = [e for e in (body.get("entries") or []) if str(e.get("text", "")).strip()][:20]
+    if not entries:
+        raise ApiError("올릴 내역이 없습니다.")
+    ts = now()
+    ids = []
+    for e in entries:
+        files = [str(f)[:300] for f in (e.get("files") or [])][:30]
+        cur = c.execute("INSERT INTO worklog(project, member, session_id, text, files, created_at) VALUES (?,?,?,?,?,?)",
+                        (s["project"], me, s["id"], str(e["text"]).strip()[:1500], json.dumps(files, ensure_ascii=False), ts))
+        ids.append(cur.lastrowid)
+    if body.get("notify", True):
+        text = "\n".join("· " + str(e["text"]).strip()[:300] for e in entries)
+        c.execute("INSERT INTO messages(project,from_member,from_session,to_session,to_member,kind,body,reply_to,created_at)"
+                  " VALUES (?,?,?,?,?,?,?,?,?)", (s["project"], me, s["id"], None, None, "log", text, None, ts))
+    return {"ids": ids}
+
+
+def ep_project_worklog(c, me, req, body):
+    project_row(c, req.path_params["name"])
+    member = req.query_params.get("member") or None
+    limit = max(1, min(int(req.query_params.get("limit") or 30), 200))
+    return worklog_rows(c, req.path_params["name"], member, limit)
+
+
 def card_view(c, row: sqlite3.Row, full: bool) -> dict:
     s = c.execute("SELECT * FROM sessions WHERE id=?", (row["session_id"],)).fetchone()
     docs = json.loads(row["docs"])
@@ -464,6 +505,7 @@ def card_view(c, row: sqlite3.Row, full: bool) -> dict:
         "recent_files": json.loads(row["recent_files"]), "tree": json.loads(row["tree"]),
         "docs": docs if full else [{k: d.get(k) for k in ("path", "truncated", "redacted")} for d in docs],
         "updated_at": row["updated_at"],
+        "worklog": worklog_rows(c, row["project"], row["member"], 20 if full else 5),
     }
     return out
 
@@ -532,6 +574,11 @@ def ep_who(c, me, req, body):
                 if n:
                     score += min(n, 5) * 1.5
                     why.append(f"{d['path']}: {_snippet(d['text'], t)}")
+                    hit = True
+            for w_ in v["worklog"]:
+                if t in w_["text"].lower() or any(t in f.lower() for f in w_["files"]):
+                    score += 2.5
+                    why.append(f"작업 내역({w_['created_at'][:10]}): {_snippet(w_['text'], t) if t in w_['text'].lower() else w_['text'][:120]}")
                     hit = True
             fh = [f for f in files if t in f.lower()]
             if fh:
@@ -923,6 +970,8 @@ routes = [
     Route("/api/sessions/{sid}/poll", endpoint(ep_session_poll), methods=["POST"]),
     Route("/api/sessions/{sid}/ack", endpoint(ep_session_ack), methods=["POST"]),
     Route("/api/sessions/{sid}/card", endpoint(ep_session_card), methods=["PUT"]),
+    Route("/api/sessions/{sid}/worklog", endpoint(ep_session_worklog), methods=["POST"]),
+    Route("/api/projects/{name}/worklog", endpoint(ep_project_worklog)),
     Route("/api/cards/{sid}", endpoint(ep_card)),
     Route("/api/projects/{name}/cards", endpoint(ep_project_cards)),
     Route("/api/projects/{name}/who", endpoint(ep_who)),

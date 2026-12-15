@@ -30,6 +30,7 @@ import urllib.request
 HOME_DIR = os.environ.get("RELAY_HOME") or os.path.expanduser("~/.claude/relay")
 CONFIG_PATH = os.environ.get("RELAY_CONFIG", os.path.join(HOME_DIR, "config.json"))
 STATE_DIR = os.path.join(HOME_DIR, "state")
+DRAFTS_PATH = os.path.join(HOME_DIR, "drafts.json")  # 작업 기록 초안: 내 PC에만, 고른 것만 서버로
 
 
 class RelayError(Exception):
@@ -231,6 +232,53 @@ def build_tree(root: str) -> dict:
             "branch": git_branch(root), "folder": os.path.basename(root)}
 
 
+def load_drafts() -> list[dict]:
+    try:
+        with open(DRAFTS_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return []
+
+
+def save_drafts(drafts: list[dict]) -> None:
+    os.makedirs(HOME_DIR, exist_ok=True)
+    tmp = f"{DRAFTS_PATH}.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(drafts[-200:], f, ensure_ascii=False, indent=1)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, DRAFTS_PATH)
+
+
+def git_head(root: str) -> str:
+    try:
+        out = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=3)
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def git_commits_after(root: str, head: str) -> list[str]:
+    """head 이후 새로 생긴 커밋 메시지(최근 5개). head가 없으면(저장소 아님·첫 커밋 전) 빈 목록."""
+    if not head:
+        return []
+    try:
+        out = subprocess.run(["git", "-C", root, "log", f"{head}..HEAD", "--format=%s", "-n", "5"],
+                             capture_output=True, text=True, timeout=3)
+        return [l for l in out.stdout.splitlines() if l.strip()] if out.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def draft_text(d: dict) -> str:
+    """'그대로 공유'할 때 올라가는 글: 프롬프트는 빼고 바뀐 파일·커밋만."""
+    parts = []
+    if d.get("commits"):
+        parts.append("커밋: " + " / ".join(d["commits"]))
+    if d.get("files"):
+        parts.append("바뀐 파일: " + ", ".join(d["files"][:10]) + (f" 외 {len(d['files']) - 10}개" if len(d["files"]) > 10 else ""))
+    return " · ".join(parts) or "(내용 없음)"
+
+
 def digest(obj) -> str:
     return hashlib.sha1(json.dumps(obj, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
@@ -339,7 +387,7 @@ def register_session(cfg: dict, session_id: str, cwd: str, mapping: dict) -> dic
 # ------------------------------------------------------------------ formatting
 
 PRESENCE_KO = {"working": "작업 중", "idle": "대기", "away": "자리 비움", "ended": "종료"}
-KIND_KO = {"message": "메시지", "question": "질문", "answer": "답변"}
+KIND_KO = {"message": "메시지", "question": "질문", "answer": "답변", "log": "작업 기록"}
 TASK_KIND_KO = {"created": "새 요청", "claimed": "담당 수락", "status": "상태 변경", "comment": "업데이트",
                 "question": "질문", "result": "완료 보고", "reassigned": "담당 변경"}
 

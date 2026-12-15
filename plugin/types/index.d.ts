@@ -5,7 +5,7 @@ export type InboxItem = {
   /** 'm:<메시지 id>' | 'e:<요청 소식 id>' — 버튼 key이자 고유 id */
   key: string
   /** question | message | answer: 메시지, request: 새 업무 요청, task: 요청의 진행 소식 */
-  kind: 'question' | 'message' | 'answer' | 'request' | 'task'
+  kind: 'question' | 'message' | 'answer' | 'log' | 'request' | 'task'
   id: number
   from: string
   /** 보낸 세션 id 앞 8자리(없을 수 있음) */
@@ -23,11 +23,26 @@ export type InboxItem = {
   replyTo: number
 }
 
+/** 내 PC에만 있는 작업 기록 초안(~/.claude/relay/drafts.json) */
+export type Draft = {
+  id: string
+  project: string
+  session_id: string
+  at: string
+  /** 사용자의 원래 요청 첫 부분: 공유할 때 기본으로 빠진다 */
+  prompt: string
+  files: string[]
+  commits: string[]
+}
+
 declare module 'claude-code' {
   interface PluginState {
     relay: {
       items: Shaped<InboxItem[]>
       selected: string
+      drafts: Shaped<Draft[]>
+      shareFocus: string
+      shareChecked: Shaped<string[]>
     }
   }
 }

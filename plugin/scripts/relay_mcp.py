@@ -358,6 +358,10 @@ def _fmt_card(v: dict, full: bool) -> str:
             lines.append("  폴더: " + ", ".join(f"{d['path']}({d['files']})" for d in t["dirs"][:15]))
         if t.get("recent"):
             lines.append("  최근 바뀐 파일: " + ", ".join(t["recent"][:10]))
+    wl = v.get("worklog") or []
+    if wl:
+        lines.append("작업 내역(본인이 골라 올린 것):")
+        lines += [f"  · {w['created_at'][:16].replace('T', ' ')} {w['text']}" for w in wl[: 20 if full else 5]]
     docs = v.get("docs") or []
     if docs:
         if full:
@@ -421,6 +425,47 @@ def set_doc_sharing(a):
                 + "\nget_card()로 동료에게 보이는 모습을 확인할 수 있습니다.")
     R.api(cfg, "PUT", f"/api/sessions/{st['session_id']}/card", {"docs": []})
     return "계획 문서 공유를 껐고, 이미 올라간 문서는 카드에서 지웠습니다."
+
+
+@tool("내 PC에만 쌓인 작업 기록 초안(파일을 고치거나 커밋한 작업마다 하나, 아직 공유 안 됨)을 본다. "
+      "초안의 prompt는 사용자의 원래 요청이라 사적일 수 있으니 공유할 글에 그대로 옮기지 말 것.")
+def list_worklog_drafts(a):
+    cfg, st = ctx()
+    need_project(st)
+    ds = [d for d in R.load_drafts() if d.get("project") == st["project"]]
+    if not ds:
+        return "공유 안 한 작업 기록 초안이 없습니다."
+    return "\n\n".join(f"[{d['id']}] {d['at'][:16].replace('T', ' ')}\n요청: {d.get('prompt') or '-'}\n{R.draft_text(d)}"
+                       for d in ds[-30:])
+
+
+@tool("작업 내역을 팀에 공유한다(프로젝트 세션 카드의 '작업 내역'과 who_knows 검색에 들어감). "
+      "반드시 올릴 글을 사용자에게 먼저 보여 주고 확인받은 뒤 호출할 것. 글에는 무엇을 했는지와 관련 파일만, "
+      "프롬프트 원문·비밀값·개인 정보는 넣지 말 것. draft_ids의 초안은 공유 후 지운다.",
+      {"entries": {"type": "array", "items": S, "description": "올릴 작업 내역, 한 항목에 한두 줄"},
+       "draft_ids": {"type": "array", "items": S, "description": "이 내역으로 정리한 초안 id들(지움)"},
+       "notify": {**B, "description": "프로젝트 동료 메시지함에도 소식으로 보낼지(기본 true)"}},
+      ["entries"])
+def share_worklog(a):
+    cfg, st = ctx()
+    need_project(st)
+    ids = set(a.get("draft_ids") or [])
+    drafts = R.load_drafts()
+    files = sorted({f for d in drafts if d["id"] in ids for f in d.get("files", [])})
+    entries = [{"text": t, "files": files} for t in a["entries"] if str(t).strip()]
+    notify = a.get("notify", cfg.get("worklog_notify", True))
+    R.api(cfg, "POST", f"/api/sessions/{st['session_id']}/worklog", {"entries": entries, "notify": notify})
+    if ids:
+        R.save_drafts([d for d in R.load_drafts() if d["id"] not in ids])
+    return f"작업 내역 {len(entries)}개를 공유했습니다" + (" (동료 메시지함에도 알림)" if notify else "") + "."
+
+
+@tool("작업 기록 초안을 공유하지 않고 지운다.", {"draft_ids": {"type": "array", "items": S}}, ["draft_ids"])
+def discard_worklog_drafts(a):
+    ids = set(a["draft_ids"])
+    before = R.load_drafts()
+    R.save_drafts([d for d in before if d["id"] not in ids])
+    return f"초안 {len(before) - len(R.load_drafts())}개를 지웠습니다."
 
 
 def _send(a, kind):
