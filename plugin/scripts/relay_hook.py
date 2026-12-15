@@ -53,15 +53,19 @@ def on_session_start(cfg: dict, inp: dict) -> None:
     if others:
         lines.append("지금 이 프로젝트의 다른 세션:")
         lines += ["- " + R.fmt_session(s) for s in others]
+    if R.inbox_mode(cfg):
+        lines.append("동료가 보낸 메시지·질문·요청은 사용자 화면의 relay 메시지함(/relay-inbox)에 뜨고, "
+                     "사용자가 고른 것만 이 대화로 넘어옵니다. 동료 소식을 직접 가져오려 하지 마세요.")
     inbox = R.fmt_inbox(mapping["project"], res.get("messages", []), res.get("task_events", []))
     if inbox:
         lines += ["", inbox]
     emit_context("SessionStart", "\n".join(lines))
 
 
-def heartbeat(cfg: dict, st: dict, state: str) -> dict | None:
+def heartbeat(cfg: dict, st: dict, state: str, fetch: bool = True) -> dict | None:
     try:
-        return R.api(cfg, "POST", f"/api/sessions/{st['session_id']}/heartbeat", {"state": state}, timeout=3)
+        return R.api(cfg, "POST", f"/api/sessions/{st['session_id']}/heartbeat",
+                     {"state": state, "fetch": fetch}, timeout=3)
     except R.RelayError:
         return None
 
@@ -93,7 +97,7 @@ def main() -> None:
             return
     st["last_poll"] = time.time()
     R.write_state(st)
-    res = heartbeat(cfg, st, "idle" if event == "stop" else "working")
+    res = heartbeat(cfg, st, "idle" if event == "stop" else "working", fetch=not R.inbox_mode(cfg))
     if not res:
         return
     text = R.fmt_inbox(st["project"], res.get("messages", []), res.get("task_events", []))

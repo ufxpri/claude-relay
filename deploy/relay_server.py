@@ -68,6 +68,9 @@ CREATE TABLE IF NOT EXISTS messages (
   kind TEXT NOT NULL,                          -- message | question | answer
   body TEXT NOT NULL, reply_to INTEGER, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS event_acks (      -- 메시지함에서 처리한 요청 소식(멤버별)
+  member TEXT NOT NULL, event_id INTEGER NOT NULL, PRIMARY KEY (member, event_id)
+);
 CREATE TABLE IF NOT EXISTS deliveries (
   message_id INTEGER NOT NULL, session_id TEXT NOT NULL, delivered_at TEXT NOT NULL,
   PRIMARY KEY (message_id, session_id)
@@ -242,9 +245,10 @@ def task_events_for(c, me: str, project: str, mark: bool) -> list[dict]:
         SELECT e.*, t.title, t.project FROM task_events e JOIN tasks t ON t.id=e.task_id
         WHERE e.id > ? AND e.author != ? AND t.project = ?
           AND (t.requester=? OR t.assignee=? OR (t.assignee IS NULL AND e.kind='created'))
+          AND NOT EXISTS (SELECT 1 FROM event_acks a WHERE a.member=? AND a.event_id=e.id)
         ORDER BY e.id
         """,
-        (after, me, project, me, me),
+        (after, me, project, me, me, me),
     ).fetchall()
     if mark and rows:
         c.execute(
@@ -379,9 +383,10 @@ def ep_session_register(c, me, req, body):
         )
     s = session_row(c, sid)
     others = [x for x in live_sessions(c, project) if x["id"] != sid]
+    fetch = body.get("fetch", True)  # 메시지함 모드: 소식은 가져가지 않고 화면의 메시지함이 보여 준다
     return {"session": session_view(s), "others": others,
-            "messages": pending_messages(c, s, mark=True),
-            "task_events": task_events_for(c, me, project, mark=True)}
+            "messages": pending_messages(c, s, mark=True) if fetch else [],
+            "task_events": task_events_for(c, me, project, mark=True) if fetch else []}
 
 
 def ep_session_heartbeat(c, me, req, body):
@@ -492,9 +497,9 @@ def expire_file_requests(c) -> None:
     cutoff = (now_dt() - FILE_REQ_TTL).isoformat(timespec="seconds")
     c.execute("UPDATE file_requests SET status='expired', error='대상 세션이 응답하지 않았습니다(세션이 닫혔거나 꺼짐).'"
               " WHERE status='pending' AND created_at < ?", (cutoff,))
-    # 받아 간 지 10분 지난 내용은 지운다
+    # 올라온 지 10분 지난 파일 내용은 받아 갔든 아니든 지운다(세션마다 4초 간격 poll에서도 불려 늘 정리된다)
     old = (now_dt() - timedelta(minutes=10)).isoformat(timespec="seconds")
-    c.execute("UPDATE file_requests SET content=NULL WHERE picked_at IS NOT NULL AND picked_at < ?", (old,))
+    c.execute("UPDATE file_requests SET content=NULL WHERE content IS NOT NULL AND done_at IS NOT NULL AND done_at < ?", (old,))
 
 
 def ep_file_request(c, me, req, body):
@@ -529,6 +534,18 @@ def ep_file_request_get(c, me, req, body):
         out["content"] = r["content"]
         c.execute("UPDATE file_requests SET picked_at=COALESCE(picked_at, ?) WHERE id=?", (now(), r["id"]))
     return out
+
+
+def ep_session_ack(c, me, req, body):
+    """메시지함에서 처리한 항목을 이 세션에 전달된 것으로 표시. body: message_ids, event_ids"""
+    s = own_session(c, me, req.path_params["sid"])
+    ts = now()
+    mids = [int(x) for x in body.get("message_ids") or []]
+    eids = [int(x) for x in body.get("event_ids") or []]
+    c.executemany("INSERT OR IGNORE INTO deliveries(message_id, session_id, delivered_at) VALUES (?,?,?)",
+                  [(m, s["id"], ts) for m in mids])
+    c.executemany("INSERT OR IGNORE INTO event_acks(member, event_id) VALUES (?,?)", [(me, e) for e in eids])
+    return {"acked": {"messages": mids, "events": eids}}
 
 
 def ep_session_poll(c, me, req, body):
@@ -754,6 +771,7 @@ routes = [
     Route("/api/sessions/{sid}/end", endpoint(ep_session_end), methods=["POST"]),
     Route("/api/sessions/{sid}/messages", endpoint(ep_session_messages)),
     Route("/api/sessions/{sid}/poll", endpoint(ep_session_poll), methods=["POST"]),
+    Route("/api/sessions/{sid}/ack", endpoint(ep_session_ack), methods=["POST"]),
     Route("/api/files", endpoint(ep_file_request), methods=["POST"]),
     Route("/api/files/{rid:int}", endpoint(ep_file_request_get)),
     Route("/api/files/{rid:int}/fulfill", endpoint(ep_file_fulfill), methods=["POST"]),

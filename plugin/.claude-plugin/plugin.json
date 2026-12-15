@@ -1,6 +1,9 @@
 {
   "name": "relay",
-  "version": "0.1.0",
-  "description": "팀원들의 Claude Code 세션을 공유 프로젝트로 잇는다: 폴더→프로젝트 자동 등록, 동료 세션 보기, 메시지·질문, 열린 세션의 파일 가져오기, 업무 요청",
-  "author": { "name": "ufxpri" }
+  "version": "0.2.0",
+  "description": "팀원들의 Claude Code 세션을 공유 프로젝트로 잇는다: 폴더→프로젝트 자동 등록, 동료 세션 보기, 메시지·질문, 열린 세션의 파일 가져오기, 업무 요청, 메시지함(↑↓ 고르고 4지선다로 처리)",
+  "author": {
+    "name": "ufxpri"
+  },
+  "types": "./types/index.d.ts"
 }

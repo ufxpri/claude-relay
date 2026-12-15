@@ -352,6 +352,14 @@ def get_message(a):
 def check_messages(a):
     cfg, st = ctx()
     need_project(st)
+    if R.inbox_mode(cfg):
+        res = R.api(cfg, "GET", f"/api/sessions/{st['session_id']}/messages", query={"peek": "1"})
+        n_m, n_e = len(res["messages"]), len(res["task_events"])
+        if not n_m and not n_e:
+            return "새 소식이 없습니다."
+        who = sorted({m["from_member"] for m in res["messages"]} | {e["author"] for e in res["task_events"]})
+        return (f"메시지함에 처리 안 한 소식 {n_m + n_e}개({', '.join(who)}). 내용은 사용자가 화면의 메시지함"
+                "(/relay-inbox)에서 확인하고 골라야 이 대화로 넘어옵니다. 사용자에게 메시지함을 열어 보라고 안내하세요.")
     res = R.api(cfg, "GET", f"/api/sessions/{st['session_id']}/messages")
     return R.fmt_inbox(st["project"], res["messages"], res["task_events"]) or "새 소식이 없습니다."
 

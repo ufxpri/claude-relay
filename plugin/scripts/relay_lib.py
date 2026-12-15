@@ -61,6 +61,12 @@ def configured(cfg: dict) -> bool:
     return bool(cfg.get("server") and cfg.get("token"))
 
 
+def inbox_mode(cfg: dict) -> bool:
+    """true(기본): 동료 소식은 화면의 메시지함에 뜨고, 사용자가 골라야 Claude에게 넘어간다.
+    false: 예전처럼 훅이 작업 중에 대화에 바로 넣는다(config.json의 "inbox": false)."""
+    return cfg.get("inbox", True) is not False
+
+
 def mapping_entry(v) -> dict:
     if isinstance(v, str):
         return {"project": v, "share_files": True}
@@ -183,7 +189,7 @@ def hostname() -> str:
 def register_session(cfg: dict, session_id: str, cwd: str, mapping: dict) -> dict:
     return api(cfg, "POST", "/api/sessions", {
         "session_id": session_id, "project": mapping["project"], "cwd": cwd,
-        "host": hostname(), "branch": git_branch(cwd),
+        "host": hostname(), "branch": git_branch(cwd), "fetch": not inbox_mode(cfg),
     })
 
 
