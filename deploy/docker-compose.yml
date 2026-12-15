@@ -1,0 +1,23 @@
+# Claude Relay hub. Put it behind a reverse proxy (see relay.caddy); the port is not published.
+name: claude-relay
+services:
+  relay:
+    build: .
+    image: claude-relay:local
+    container_name: claude-relay
+    restart: always
+    mem_limit: 128m
+    memswap_limit: 256m
+    volumes:
+      - ./data:/data           # relay.db (멤버 토큰·프로젝트·메시지)
+    networks:
+      - caddy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8766/health',timeout=3)"]
+      interval: 60s
+      timeout: 5s
+
+networks:
+  caddy:
+    external: true
+    name: caddy_default

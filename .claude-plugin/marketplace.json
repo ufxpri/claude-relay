@@ -1,0 +1,7 @@
+{
+  "name": "claude-relay",
+  "owner": { "name": "ufxpri" },
+  "plugins": [
+    { "name": "relay", "source": "./plugin", "description": "팀원들의 Claude Code 세션을 공유 프로젝트로 잇는 플러그인" }
+  ]
+}

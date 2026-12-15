@@ -1,0 +1,9 @@
+# Caddy site example. Replace the host with your own domain.
+# The app authenticates with its own per-member tokens; no SSO in front.
+relay.example.com {
+	request_body {
+		max_size 10MB
+	}
+	encode gzip
+	reverse_proxy claude-relay:8766
+}
