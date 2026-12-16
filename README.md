@@ -174,3 +174,7 @@ deploy/                     Docker + Caddy 예시
 - 파일 요청은 두 경우 모두 MCP 백그라운드가 4초마다 처리합니다.
 
 프로젝트 삭제는 만든 사람만 할 수 있고, 보관 처리입니다(로컬 파일은 건드리지 않음).
+
+## 적용 검토
+
+- [감리 대응형 문서 작업에 Relay를 쓴다면](docs/case-study-audit-response.md)
